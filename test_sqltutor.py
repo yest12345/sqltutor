@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""SQLTutor 自动化测试：漏洞版 / 安全版 / 字符型 / HTML 报告 / 安全边界。
+运行：python3 -m unittest -v
+"""
+import threading, unittest
+
+import demo_app
+import sqltutor
+
+
+class SQLTutorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = demo_app.make_server(port=0)  # 随机空闲端口
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def scan(self, path):
+        # delay 用短一点，测试快；原理和默认 2s 一样
+        return sqltutor.scan(self.url(path), delay=0.8)
+
+    def test_numeric_vulnerable(self):
+        r = self.scan("/search?id=1")
+        self.assertGreaterEqual(r.score, 4)
+        self.assertIn("高度疑似", r.verdict)
+        # 数字型真假对比 + 时间探针都应命中
+        self.assertGreater(r.steps[2].score, 0)
+        self.assertGreater(r.steps[4].score, 0)
+
+    def test_numeric_safe(self):
+        r = self.scan("/safe?id=1")
+        self.assertEqual(r.score, 0)
+        self.assertIn("未发现", r.verdict)
+
+    def test_string_vulnerable(self):
+        r = self.scan("/search_name?name=keyboard")
+        self.assertGreaterEqual(r.score, 4)
+        self.assertIn("高度疑似", r.verdict)
+        # 字符型真假对比（第4步）应命中，数字型（第3步）不应误报
+        self.assertGreater(r.steps[3].score, 0)
+        self.assertEqual(r.steps[2].score, 0)
+
+    def test_string_safe(self):
+        r = self.scan("/safe_name?name=keyboard")
+        self.assertEqual(r.score, 0)
+        self.assertIn("未发现", r.verdict)
+
+    def test_html_report(self):
+        r = self.scan("/search?id=1")
+        page = sqltutor.render_html(r)
+        for keyword in ("讲解报告", "为什么发这个请求", "预期", "实际", "小结论", "高度疑似"):
+            self.assertIn(keyword, page)
+        # 报告里不能有未转义的注入 payload 当标签
+        self.assertNotIn("<script", page)
+
+    def test_multi_param_vulnerable(self):
+        results = sqltutor.scan_all(self.url("/search_multi?id=1&name=keyboard"), delay=0.8)
+        self.assertEqual([r.param for r in results], ["id", "name"])
+        for r in results:
+            self.assertGreaterEqual(r.score, 4, r.param)
+            self.assertIn("高度疑似", r.verdict)
+
+    def test_multi_param_safe(self):
+        results = sqltutor.scan_all(self.url("/safe_multi?id=1&name=keyboard"), delay=0.8)
+        self.assertEqual([r.score for r in results], [0, 0])
+
+    def test_multi_param_html_and_unknown(self):
+        results = sqltutor.scan_all(self.url("/search_multi?id=1&name=keyboard"),
+                                    params=["name"], delay=0.8)
+        page = sqltutor.render_html_multi(results)
+        self.assertIn("多参数讲解报告", page)
+        self.assertIn("name=keyboard", page)
+        with self.assertRaises(ValueError):
+            sqltutor.scan_all(self.url("/search?id=1"), params=["nope"])
+
+    def test_localhost_guard(self):
+        with self.assertRaises(ValueError):
+            sqltutor.validate_target("http://example.com/search?id=1")
+        # 显式声明授权后才放行校验（这里只测校验逻辑，不真发请求）
+        sqltutor.validate_target("http://example.com/search?id=1", own=True)
+        with self.assertRaises(ValueError):
+            sqltutor.validate_target("http://127.0.0.1:8765/search")
+
+
+if __name__ == "__main__":
+    unittest.main()

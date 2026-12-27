@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>SQLTutor 讲解报告</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:860px;margin:2em auto;padding:0 1em;line-height:1.7;color:#222}
+.step{border:1px solid #ddd;border-radius:10px;padding:1em 1.2em;margin:1em 0}
+.step.hit{border-color:#d97706;background:#fffbeb}
+.badge{background:#d97706;color:#fff;border-radius:6px;padding:.1em .5em;font-size:.75em}
+table{border-collapse:collapse;width:100%}th{text-align:left;vertical-align:top;width:9em;color:#555;padding:.3em .6em .3em 0}
+td{padding:.3em 0}code{background:#f3f4f6;padding:.1em .4em;border-radius:4px;word-break:break-all}
+.verdict{font-size:1.15em;font-weight:700}
+</style></head><body>
+<h1>SQLTutor 讲解报告</h1>
+<p>目标：<code>http://127.0.0.1:8765/search_name?name=keyboard</code>，参数 <code>name=keyboard</code></p>
+<p class="verdict">结论：高度疑似存在 SQL 注入（证据分 6）</p>
+
+    <section class="step">
+      <h2>第1步【基准】</h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>先正常访问，记住页面长什么样、响应多快——后面所有判断都跟它比。</td></tr>
+        <tr><th>请求</th><td><code>http://127.0.0.1:8765/search_name?name=keyboard</code></td></tr>
+        <tr><th>预期</th><td>正常页面，作为对照组</td></tr>
+        <tr><th>实际</th><td>状态 200，页面 12 字符，耗时 0.03s</td></tr>
+        <tr><th>小结论</th><td>对照组已记录。</td></tr>
+      </table>
+    </section>
+
+    <section class="step hit">
+      <h2>第2步【引号探针】 <span class="badge">命中 +2</span></h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>把值改成「基准+单引号」。引号在 SQL 里是字符串的边界：如果程序把输入直接拼进 SQL，多出的引号会把语句弄坏、数据库报错；如果用了参数化查询，引号只是普通字符，页面应无异常。</td></tr>
+        <tr><th>请求</th><td><code>name=&quot;keyboard&#x27;&quot;</code></td></tr>
+        <tr><th>预期</th><td>有漏洞：可能出现数据库报错；安全：无报错（最多查不到数据）</td></tr>
+        <tr><th>实际</th><td>状态 200，发现数据库报错特征：[&#x27;sqlite3.&#x27;, &#x27;operationalerror&#x27;]</td></tr>
+        <tr><th>小结论</th><td>报错说明输入进了 SQL 语法层，苗头很强！</td></tr>
+      </table>
+    </section>
+
+    <section class="step">
+      <h2>第3步【数字型真假对比】</h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>分别拼 AND 1=1（永远真）和 AND 1=2（永远假）。参数如果是数字型（如 id=1），拼接时数据库会把这段逻辑一起执行；参数化时整串只会被当成一个查不到的值。</td></tr>
+        <tr><th>请求</th><td><code>name=&#x27;keyboard AND 1=1&#x27;  与  name=&#x27;keyboard AND 1=2&#x27;</code></td></tr>
+        <tr><th>预期</th><td>有漏洞：真条件页面≈基准、假条件明显不同；安全（参数化）：两者差不多（通常都查不到）</td></tr>
+        <tr><th>实际</th><td>真条件与基准相似度 0.00，假条件 0.00</td></tr>
+        <tr><th>小结论</th><td>真假没拉开差距，这一型没测出来（可能参数不是这一型，或已参数化）。</td></tr>
+      </table>
+    </section>
+
+    <section class="step hit">
+      <h2>第4步【字符型真假对比】 <span class="badge">命中 +2</span></h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>参数如果是字符型（如 name=&#x27;keyboard&#x27;），输入被包在引号里。先用一个单引号把字符串提前闭合，再拼 AND &#x27;1&#x27;=&#x27;1（真）/ AND &#x27;1&#x27;=&#x27;2（假），最后留一个未闭合的引号让程序原有的引号来收尾——这样整句 SQL 语法仍然完整，数据库就会执行我们拼的逻辑。</td></tr>
+        <tr><th>请求</th><td><code>name=&quot;keyboard&#x27; AND &#x27;1&#x27;=&#x27;1&quot;  与  name=&quot;keyboard&#x27; AND &#x27;1&#x27;=&#x27;2&quot;</code></td></tr>
+        <tr><th>预期</th><td>有漏洞：真条件页面≈基准、假条件明显不同；安全（参数化）：两者差不多（通常都查不到）</td></tr>
+        <tr><th>实际</th><td>真条件与基准相似度 1.00，假条件 0.00</td></tr>
+        <tr><th>小结论</th><td>数据库真的在执行你拼进去的逻辑——这一型注入基本坐实。</td></tr>
+      </table>
+    </section>
+
+    <section class="step hit">
+      <h2>第5步【时间延迟探针】 <span class="badge">命中 +2</span></h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>让数据库「睡」2 秒再回答（sleep 函数）。道理：页面内容看不出差别时（盲注），就看时间——如果响应真的慢了约这么久，说明数据库执行了我们拼进去的函数。注意各数据库延迟函数不同（MySQL: SLEEP，PostgreSQL: pg_sleep，SQL Server: WAITFOR DELAY；SQLite 原生没有，本地靶场注册了 sleep() 模拟），这里只试一种、短延迟，保守优先。</td></tr>
+        <tr><th>请求</th><td><code>name=&#x27;keyboard AND sleep(2)&#x27;；name=&quot;keyboard&#x27; AND sleep(2) AND &#x27;1&#x27;=&#x27;1&quot;</code></td></tr>
+        <tr><th>预期</th><td>有漏洞：响应比基准（0.03s）慢约 2s 且复测仍慢；安全：耗时与基准差不多。误报风险：网络抖动/服务器忙也会变慢，所以必须复测、且只作辅助证据。</td></tr>
+        <tr><th>实际</th><td>数字型耗时 0.00s，字符型耗时 2.00s，字符型复测耗时 2.00s</td></tr>
+        <tr><th>小结论</th><td>字符型延迟两次都成立——数据库执行了拼进去的 sleep，支持注入判断。</td></tr>
+      </table>
+    </section>
+<p>修复方法：参数化查询（预编译），永远不要把用户输入拼进 SQL。</p>
+<p><small>本报告由 SQLTutor 安全模式生成：只发无害探针，不提取数据。仅用于授权测试与学习。</small></p>
+</body></html>

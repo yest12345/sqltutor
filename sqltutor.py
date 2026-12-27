@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""SQLTutor v3: explainable, safe-mode SQL injection *detection* for learning.
+
+Sends only harmless probes (a quote, true/false conditions, one short
+sleep-style delay). It never extracts data, writes to a database, evades
+WAFs, or runs OS commands. Default: localhost targets only. Other targets
+require --i-own-this-target, i.e. the operator asserting they own / are
+authorized to test the target.
+"""
+import argparse, html, sys, time, urllib.error, urllib.parse, urllib.request
+from dataclasses import dataclass, field
+
+ERROR_SIGNS = ["sql syntax", "sqlite3.", "operationalerror", "unclosed quotation",
+               "you have an error in your sql", "ora-", "pg_query", "mysql_fetch"]
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+@dataclass
+class Step:
+    title: str
+    why: str          # 为什么发这个请求（大白话）
+    request: str      # 实际请求（URL / 参数值）
+    expected: str     # 如果有漏洞 / 如果安全，预期看到什么
+    actual: str       # 实际看到什么
+    conclusion: str   # 这一步说明什么
+    score: int = 0
+
+
+@dataclass
+class ScanResult:
+    url: str
+    param: str
+    base: str
+    steps: list = field(default_factory=list)
+
+    @property
+    def score(self):
+        return sum(s.score for s in self.steps)
+
+    @property
+    def verdict(self):
+        if self.score >= 4:
+            return "高度疑似存在 SQL 注入"
+        if self.score >= 2:
+            return "疑似存在 SQL 注入（建议人工复核）"
+        return "未发现明显注入迹象（不等于绝对安全，可能是探针没覆盖到）"
+
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "SQLTutor/0.3 (learning)"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode("utf-8", "replace"), time.time() - t0
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace"), time.time() - t0
+
+
+def with_param(url, param, value):
+    p = urllib.parse.urlparse(url)
+    q = dict(urllib.parse.parse_qsl(p.query))
+    q[param] = value
+    return urllib.parse.urlunparse(p._replace(query=urllib.parse.urlencode(q)))
+
+
+def similarity(a, b):
+    if a == b:
+        return 1.0
+    sa, sb = set(a.split()), set(b.split())
+    return len(sa & sb) / max(1, len(sa | sb))
+
+
+def validate_target(url, own=False):
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host not in LOCAL_HOSTS and not own:
+        raise ValueError("拒绝：默认只测本机靶场。测自己授权的目标请加 --i-own-this-target")
+    qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+    if not qs:
+        raise ValueError("URL 里没有参数，没法测。例：.../search?id=1")
+    return qs
+
+
+def _boolean_step(title, why, url, param, true_val, false_val, baseline, fetch_fn):
+    _, bt, _ = fetch_fn(with_param(url, param, true_val))
+    _, bf, _ = fetch_fn(with_param(url, param, false_val))
+    sim_t, sim_f = similarity(baseline, bt), similarity(baseline, bf)
+    hit = sim_t > 0.8 and sim_f < 0.8
+    return Step(
+        title=title, why=why,
+        request=f"{param}={true_val!r}  与  {param}={false_val!r}",
+        expected="有漏洞：真条件页面≈基准、假条件明显不同；安全（参数化）：两者差不多（通常都查不到）",
+        actual=f"真条件与基准相似度 {sim_t:.2f}，假条件 {sim_f:.2f}",
+        conclusion=("数据库真的在执行你拼进去的逻辑——这一型注入基本坐实。" if hit
+                    else "真假没拉开差距，这一型没测出来（可能参数不是这一型，或已参数化）。"),
+        score=2 if hit else 0)
+
+
+def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
+    qs = validate_target(url, own=True)  # 调用方负责授权校验；scan 本身只做检测
+    param = param or next(iter(qs))
+    base = qs[param]
+    result = ScanResult(url=url, param=param, base=base)
+    add = result.steps.append
+
+    # 1 基准
+    s0, b0, t0 = fetch_fn(url)
+    add(Step("第1步【基准】",
+             "先正常访问，记住页面长什么样、响应多快——后面所有判断都跟它比。",
+             url, "正常页面，作为对照组",
+             f"状态 {s0}，页面 {len(b0)} 字符，耗时 {t0:.2f}s",
+             "对照组已记录。"))
+
+    # 2 引号探针（报错型）
+    s1, b1, _ = fetch_fn(with_param(url, param, base + "'"))
+    err = [e for e in ERROR_SIGNS if e in b1.lower()]
+    add(Step("第2步【引号探针】",
+             "把值改成「基准+单引号」。引号在 SQL 里是字符串的边界：如果程序把输入直接拼进 SQL，"
+             "多出的引号会把语句弄坏、数据库报错；如果用了参数化查询，引号只是普通字符，页面应无异常。",
+             f"{param}={base + chr(39)!r}",
+             "有漏洞：可能出现数据库报错；安全：无报错（最多查不到数据）",
+             f"状态 {s1}" + (f"，发现数据库报错特征：{err}" if err else "，没看到典型报错"),
+             "报错说明输入进了 SQL 语法层，苗头很强！" if err else "没报错不代表安全——很多程序会把报错藏起来，所以还要做下面的对比探针。",
+             score=2 if err else 0))
+
+    # 3 数字型真假对比
+    add(_boolean_step(
+        "第3步【数字型真假对比】",
+        "分别拼 AND 1=1（永远真）和 AND 1=2（永远假）。参数如果是数字型（如 id=1），"
+        "拼接时数据库会把这段逻辑一起执行；参数化时整串只会被当成一个查不到的值。",
+        url, param, f"{base} AND 1=1", f"{base} AND 1=2", b0, fetch_fn))
+
+    # 4 字符型真假对比（引号闭合）
+    add(_boolean_step(
+        "第4步【字符型真假对比】",
+        "参数如果是字符型（如 name='keyboard'），输入被包在引号里。先用一个单引号把字符串提前闭合，"
+        "再拼 AND '1'='1（真）/ AND '1'='2（假），最后留一个未闭合的引号让程序原有的引号来收尾——"
+        "这样整句 SQL 语法仍然完整，数据库就会执行我们拼的逻辑。",
+        url, param, f"{base}' AND '1'='1", f"{base}' AND '1'='2", b0, fetch_fn))
+
+    # 5 时间延迟探针
+    if time_probe:
+        add(_time_step(url, param, base, t0, delay, fetch_fn))
+
+    return result
+
+
+def _time_step(url, param, base, baseline_t, delay, fetch_fn):
+    """保守的时间探针：只用一种 sleep 风格、短延迟、命中后复测一次确认。
+
+    说明：各数据库延迟函数不同（MySQL 的 SLEEP()、PostgreSQL 的 pg_sleep()、
+    SQL Server 的 WAITFOR DELAY，SQLite 原生没有——本地靶场注册了 sleep() 来模拟）。
+    本工具不逐个方言乱试：没延迟不证明安全，可能只是方言不对。
+    误报风险：网络抖动、服务器忙、缓存冷热都会让响应变慢，所以命中后必须复测，
+    两次都慢才算数；即便如此也只是「疑似」，要结合其他探针看。
+    """
+    candidates = [
+        ("数字型", f"{base} AND sleep({delay:g})"),
+        ("字符型", f"{base}' AND sleep({delay:g}) AND '1'='1"),
+    ]
+    tried, hit_kind = [], None
+    for kind, value in candidates:
+        _, _, elapsed = fetch_fn(with_param(url, param, value))
+        tried.append(f"{kind}耗时 {elapsed:.2f}s")
+        if elapsed >= delay * 0.75 and elapsed > baseline_t + delay * 0.5:
+            # 复测确认，防网络抖动误报
+            _, _, again = fetch_fn(with_param(url, param, value))
+            tried.append(f"{kind}复测耗时 {again:.2f}s")
+            if again >= delay * 0.75:
+                hit_kind = kind
+            break
+    return Step(
+        "第5步【时间延迟探针】",
+        f"让数据库「睡」{delay:g} 秒再回答（sleep 函数）。道理：页面内容看不出差别时（盲注），"
+        "就看时间——如果响应真的慢了约这么久，说明数据库执行了我们拼进去的函数。"
+        "注意各数据库延迟函数不同（MySQL: SLEEP，PostgreSQL: pg_sleep，SQL Server: WAITFOR DELAY；"
+        "SQLite 原生没有，本地靶场注册了 sleep() 模拟），这里只试一种、短延迟，保守优先。",
+        "；".join(f"{param}={v!r}" for _, v in candidates),
+        f"有漏洞：响应比基准（{baseline_t:.2f}s）慢约 {delay:g}s 且复测仍慢；安全：耗时与基准差不多。"
+        "误报风险：网络抖动/服务器忙也会变慢，所以必须复测、且只作辅助证据。",
+        "，".join(tried),
+        (f"{hit_kind}延迟两次都成立——数据库执行了拼进去的 sleep，支持注入判断。" if hit_kind
+         else "没有稳定延迟。可能已参数化，也可能只是延迟函数方言不对，不能单独凭这步下结论。"),
+        score=2 if hit_kind else 0)
+
+
+def scan_all(url, params=None, fetch_fn=fetch, time_probe=True, delay=2.0):
+    """逐个检测 URL 里的每个参数，其余参数保持原值。
+
+    大白话：一个链接里常有好几个输入口（id、name、page...），漏洞可能只藏在
+    其中一个。逐个测、单独下结论，才不会把 A 参数的漏洞算到 B 头上。
+    """
+    qs = validate_target(url, own=True)  # 调用方负责授权校验
+    names = list(params) if params else list(qs)
+    unknown = [n for n in names if n not in qs]
+    if unknown:
+        raise ValueError(f"URL 里没有这些参数：{unknown}；现有参数：{list(qs)}")
+    return [scan(url, param=n, fetch_fn=fetch_fn, time_probe=time_probe, delay=delay)
+            for n in names]
+
+
+def render_text(result):
+    lines = [f"目标参数：{result.param}={result.base}", ""]
+    for s in result.steps:
+        lines += [s.title, f"  为什么：{s.why}", f"  请求：{s.request}",
+                  f"  预期：{s.expected}", f"  实际：{s.actual}",
+                  f"  小结论：{s.conclusion}", ""]
+    lines.append(f"结论：{result.verdict}（证据分 {result.score}）。"
+                 "修复：参数化查询（预编译），永远不要拼接 SQL。")
+    lines.append("说明：本工具只做无害检测，不提取任何数据。")
+    return "\n".join(lines)
+
+
+def render_html(result):
+    esc = html.escape
+    cards = "\n".join(f"""
+    <section class="step{' hit' if s.score else ''}">
+      <h2>{esc(s.title)}{' <span class="badge">命中 +' + str(s.score) + '</span>' if s.score else ''}</h2>
+      <table>
+        <tr><th>为什么发这个请求</th><td>{esc(s.why)}</td></tr>
+        <tr><th>请求</th><td><code>{esc(s.request)}</code></td></tr>
+        <tr><th>预期</th><td>{esc(s.expected)}</td></tr>
+        <tr><th>实际</th><td>{esc(s.actual)}</td></tr>
+        <tr><th>小结论</th><td>{esc(s.conclusion)}</td></tr>
+      </table>
+    </section>""" for s in result.steps)
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>SQLTutor 讲解报告</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:860px;margin:2em auto;padding:0 1em;line-height:1.7;color:#222}}
+.step{{border:1px solid #ddd;border-radius:10px;padding:1em 1.2em;margin:1em 0}}
+.step.hit{{border-color:#d97706;background:#fffbeb}}
+.badge{{background:#d97706;color:#fff;border-radius:6px;padding:.1em .5em;font-size:.75em}}
+table{{border-collapse:collapse;width:100%}}th{{text-align:left;vertical-align:top;width:9em;color:#555;padding:.3em .6em .3em 0}}
+td{{padding:.3em 0}}code{{background:#f3f4f6;padding:.1em .4em;border-radius:4px;word-break:break-all}}
+.verdict{{font-size:1.15em;font-weight:700}}
+</style></head><body>
+<h1>SQLTutor 讲解报告</h1>
+<p>目标：<code>{esc(result.url)}</code>，参数 <code>{esc(result.param)}={esc(result.base)}</code></p>
+<p class="verdict">结论：{esc(result.verdict)}（证据分 {result.score}）</p>
+{cards}
+<p>修复方法：参数化查询（预编译），永远不要把用户输入拼进 SQL。</p>
+<p><small>本报告由 SQLTutor 安全模式生成：只发无害探针，不提取数据。仅用于授权测试与学习。</small></p>
+</body></html>
+"""
+
+
+def render_html_multi(results):
+    """多参数时把每个参数的讲解报告拼成一页，顶部先给总览表。"""
+    esc = html.escape
+    rows = "".join(
+        f"<tr><td><code>{esc(r.param)}={esc(r.base)}</code></td>"
+        f"<td>{r.score}</td><td>{esc(r.verdict)}</td></tr>" for r in results)
+    overview = (f"<h1>SQLTutor 多参数讲解报告</h1>"
+                f"<table><tr><th>参数</th><th>证据分</th><th>结论</th></tr>{rows}</table>"
+                f"<p>下面逐个参数讲清每一步为什么发、看到了什么。</p><hr>")
+    pages = []
+    for r in results:
+        page = render_html(r)
+        # 只取 body 内容，避免嵌套整页 HTML
+        pages.append(page.split("<body>", 1)[1].rsplit("</body>", 1)[0])
+    return ("<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+            "<title>SQLTutor 多参数讲解报告</title></head><body>"
+            + overview + "<hr>".join(pages) + "</body></html>\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="会讲课的 SQL 注入检测（安全模式）")
+    ap.add_argument("url", help="带参数的 URL，如 http://127.0.0.1:8765/search?id=1")
+    ap.add_argument("--param", help="要测的参数名（默认取第一个）")
+    ap.add_argument("--all-params", action="store_true",
+                    help="逐个检测 URL 里的全部参数（与 --param 二选一）")
+    ap.add_argument("--explain", action="store_true", help="逐步讲解（默认开，保留兼容）")
+    ap.add_argument("--html", metavar="PATH", help="同时生成 HTML 讲解报告到 PATH")
+    ap.add_argument("--no-time-probe", action="store_true", help="跳过时间延迟探针")
+    ap.add_argument("--delay", type=float, default=2.0, help="时间探针延迟秒数（0.5–5，默认 2）")
+    ap.add_argument("--i-own-this-target", action="store_true",
+                    help="断言这是你拥有/获授权测试的目标（非本机时必需）")
+    args = ap.parse_args(argv)
+    if not 0.5 <= args.delay <= 5:
+        ap.error("--delay 必须在 0.5–5 秒之间（保守短延迟）")
+    try:
+        validate_target(args.url, own=args.i_own_this_target)
+    except ValueError as e:
+        sys.exit(str(e))
+    result = scan(args.url, param=args.param,
+                  time_probe=not args.no_time_probe, delay=args.delay)
+    print(render_text(result))
+    if args.html:
+        with open(args.html, "w", encoding="utf-8") as f:
+            f.write(render_html(result))
+        print(f"\nHTML 讲解报告已写入 {args.html}")
+
+
+if __name__ == "__main__":
+    main()
