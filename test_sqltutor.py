@@ -81,6 +81,27 @@ class SQLTutorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sqltutor.scan_all(self.url("/search?id=1"), params=["nope"])
 
+    def test_post_form_vulnerable_and_safe(self):
+        r = sqltutor.scan_post(self.url("/search_post"), {"id": "1"}, delay=0.8)
+        self.assertGreaterEqual(r.score, 4)
+        r = sqltutor.scan_post(self.url("/safe_post"), {"id": "1"}, delay=0.8)
+        self.assertEqual(r.score, 0)
+
+    def test_post_json_vulnerable_and_safe(self):
+        r = sqltutor.scan_post(self.url("/search_json"), {"name": "keyboard"},
+                               json_mode=True, delay=0.8)
+        self.assertGreaterEqual(r.score, 4)
+        self.assertGreater(r.steps[3].score, 0)  # 字符型真假对比命中
+        r = sqltutor.scan_post(self.url("/safe_json"), {"name": "keyboard"},
+                               json_mode=True, delay=0.8)
+        self.assertEqual(r.score, 0)
+
+    def test_post_unknown_param(self):
+        with self.assertRaises(ValueError):
+            sqltutor.scan_post(self.url("/search_post"), {"id": "1"}, param="nope")
+        with self.assertRaises(ValueError):
+            sqltutor.scan_post(self.url("/search_post"), {})
+
     def test_localhost_guard(self):
         with self.assertRaises(ValueError):
             sqltutor.validate_target("http://example.com/search?id=1")

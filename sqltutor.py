@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SQLTutor v3: explainable, safe-mode SQL injection *detection* for learning.
+"""SQLTutor v3.1: explainable, safe-mode SQL injection *detection* for learning.
 
 Sends only harmless probes (a quote, true/false conditions, one short
 sleep-style delay). It never extracts data, writes to a database, evades
@@ -7,7 +7,7 @@ WAFs, or runs OS commands. Default: localhost targets only. Other targets
 require --i-own-this-target, i.e. the operator asserting they own / are
 authorized to test the target.
 """
-import argparse, html, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, html, json, sys, time, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
 ERROR_SIGNS = ["sql syntax", "sqlite3.", "operationalerror", "unclosed quotation",
@@ -46,8 +46,11 @@ class ScanResult:
         return "未发现明显注入迹象（不等于绝对安全，可能是探针没覆盖到）"
 
 
-def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "SQLTutor/0.3 (learning)"})
+def fetch(url, data=None, content_type=None):
+    headers = {"User-Agent": "SQLTutor/0.3.1 (learning)"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers)
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
@@ -70,19 +73,19 @@ def similarity(a, b):
     return len(sa & sb) / max(1, len(sa | sb))
 
 
-def validate_target(url, own=False):
+def validate_target(url, own=False, require_query=True):
     host = urllib.parse.urlparse(url).hostname or ""
     if host not in LOCAL_HOSTS and not own:
         raise ValueError("拒绝：默认只测本机靶场。测自己授权的目标请加 --i-own-this-target")
     qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
-    if not qs:
-        raise ValueError("URL 里没有参数，没法测。例：.../search?id=1")
+    if require_query and not qs:
+        raise ValueError("URL 里没有参数，没法测。例：.../search?id=1（POST 请用 --data/--json-data）")
     return qs
 
 
-def _boolean_step(title, why, url, param, true_val, false_val, baseline, fetch_fn):
-    _, bt, _ = fetch_fn(with_param(url, param, true_val))
-    _, bf, _ = fetch_fn(with_param(url, param, false_val))
+def _boolean_step(title, why, url, param, true_val, false_val, baseline, probe):
+    _, bt, _ = probe(true_val)
+    _, bf, _ = probe(false_val)
     sim_t, sim_f = similarity(baseline, bt), similarity(baseline, bf)
     hit = sim_t > 0.8 and sim_f < 0.8
     return Step(
@@ -95,15 +98,15 @@ def _boolean_step(title, why, url, param, true_val, false_val, baseline, fetch_f
         score=2 if hit else 0)
 
 
-def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
-    qs = validate_target(url, own=True)  # 调用方负责授权校验；scan 本身只做检测
-    param = param or next(iter(qs))
-    base = qs[param]
+def _scan_core(url, param, base, probe, time_probe=True, delay=2.0):
+    """probe(value) -> (status, body, elapsed)：只替换目标参数、其余保持原值。
+    GET 查询串、POST 表单、JSON 三种入口共用同一套探针逻辑——漏洞在参数怎么进 SQL，
+    不在参数走 URL 还是请求体，所以检测道理完全一样，只是“信封”不同。"""
     result = ScanResult(url=url, param=param, base=base)
     add = result.steps.append
 
     # 1 基准
-    s0, b0, t0 = fetch_fn(url)
+    s0, b0, t0 = probe(base)
     add(Step("第1步【基准】",
              "先正常访问，记住页面长什么样、响应多快——后面所有判断都跟它比。",
              url, "正常页面，作为对照组",
@@ -111,7 +114,7 @@ def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
              "对照组已记录。"))
 
     # 2 引号探针（报错型）
-    s1, b1, _ = fetch_fn(with_param(url, param, base + "'"))
+    s1, b1, _ = probe(base + "'")
     err = [e for e in ERROR_SIGNS if e in b1.lower()]
     add(Step("第2步【引号探针】",
              "把值改成「基准+单引号」。引号在 SQL 里是字符串的边界：如果程序把输入直接拼进 SQL，"
@@ -127,7 +130,7 @@ def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
         "第3步【数字型真假对比】",
         "分别拼 AND 1=1（永远真）和 AND 1=2（永远假）。参数如果是数字型（如 id=1），"
         "拼接时数据库会把这段逻辑一起执行；参数化时整串只会被当成一个查不到的值。",
-        url, param, f"{base} AND 1=1", f"{base} AND 1=2", b0, fetch_fn))
+        url, param, f"{base} AND 1=1", f"{base} AND 1=2", b0, probe))
 
     # 4 字符型真假对比（引号闭合）
     add(_boolean_step(
@@ -135,16 +138,49 @@ def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
         "参数如果是字符型（如 name='keyboard'），输入被包在引号里。先用一个单引号把字符串提前闭合，"
         "再拼 AND '1'='1（真）/ AND '1'='2（假），最后留一个未闭合的引号让程序原有的引号来收尾——"
         "这样整句 SQL 语法仍然完整，数据库就会执行我们拼的逻辑。",
-        url, param, f"{base}' AND '1'='1", f"{base}' AND '1'='2", b0, fetch_fn))
+        url, param, f"{base}' AND '1'='1", f"{base}' AND '1'='2", b0, probe))
 
     # 5 时间延迟探针
     if time_probe:
-        add(_time_step(url, param, base, t0, delay, fetch_fn))
+        add(_time_step(url, param, base, t0, delay, probe))
 
     return result
 
 
-def _time_step(url, param, base, baseline_t, delay, fetch_fn):
+def scan(url, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
+    qs = validate_target(url, own=True)  # 调用方负责授权校验；scan 本身只做检测
+    param = param or next(iter(qs))
+    return _scan_core(url, param, qs[param],
+                      lambda v: fetch_fn(with_param(url, param, v)), time_probe, delay)
+
+
+def scan_post(url, data, param=None, json_mode=False, fetch_fn=fetch,
+              time_probe=True, delay=2.0):
+    """POST 参数检测：data 是 dict。json_mode=False 发表单（a=1&b=2），
+    True 发 JSON（{"a": "1"}）。只改目标参数，其余字段原样保留。"""
+    if not data:
+        raise ValueError("POST 数据为空，没法测。例：--data 'id=1' 或 --json-data '{\"name\": \"keyboard\"}'")
+    param = param or next(iter(data))
+    if param not in data:
+        raise ValueError(f"POST 数据里没有参数 {param!r}；现有参数：{list(data)}")
+    def probe(value):
+        payload = dict(data); payload[param] = value
+        if json_mode:
+            body = json.dumps(payload).encode()
+            return fetch_fn(url, data=body, content_type="application/json")
+        body = urllib.parse.urlencode(payload).encode()
+        return fetch_fn(url, data=body,
+                        content_type="application/x-www-form-urlencoded")
+    return _scan_core(url, param, str(data[param]), probe, time_probe, delay)
+
+
+def scan_post_all(url, data, json_mode=False, fetch_fn=fetch,
+                  time_probe=True, delay=2.0):
+    return [scan_post(url, data, param=n, json_mode=json_mode, fetch_fn=fetch_fn,
+                      time_probe=time_probe, delay=delay) for n in data]
+
+
+def _time_step(url, param, base, baseline_t, delay, probe):
     """保守的时间探针：只用一种 sleep 风格、短延迟、命中后复测一次确认。
 
     说明：各数据库延迟函数不同（MySQL 的 SLEEP()、PostgreSQL 的 pg_sleep()、
@@ -159,11 +195,11 @@ def _time_step(url, param, base, baseline_t, delay, fetch_fn):
     ]
     tried, hit_kind = [], None
     for kind, value in candidates:
-        _, _, elapsed = fetch_fn(with_param(url, param, value))
+        _, _, elapsed = probe(value)
         tried.append(f"{kind}耗时 {elapsed:.2f}s")
         if elapsed >= delay * 0.75 and elapsed > baseline_t + delay * 0.5:
             # 复测确认，防网络抖动误报
-            _, _, again = fetch_fn(with_param(url, param, value))
+            _, _, again = probe(value)
             tried.append(f"{kind}复测耗时 {again:.2f}s")
             if again >= delay * 0.75:
                 hit_kind = kind
@@ -272,6 +308,8 @@ def main(argv=None):
                     help="逐个检测 URL 里的全部参数（与 --param 二选一）")
     ap.add_argument("--explain", action="store_true", help="逐步讲解（默认开，保留兼容）")
     ap.add_argument("--html", metavar="PATH", help="同时生成 HTML 讲解报告到 PATH")
+    ap.add_argument("--data", help="POST 表单数据，如 'id=1&name=keyboard'（参数不在 URL 里时用）")
+    ap.add_argument("--json-data", help='POST JSON 数据，如 \'{"name": "keyboard"}\'')
     ap.add_argument("--no-time-probe", action="store_true", help="跳过时间延迟探针")
     ap.add_argument("--delay", type=float, default=2.0, help="时间探针延迟秒数（0.5–5，默认 2）")
     ap.add_argument("--i-own-this-target", action="store_true",
@@ -279,17 +317,35 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not 0.5 <= args.delay <= 5:
         ap.error("--delay 必须在 0.5–5 秒之间（保守短延迟）")
+    if args.data and args.json_data:
+        ap.error("--data 与 --json-data 二选一")
     try:
-        validate_target(args.url, own=args.i_own_this_target)
-    except ValueError as e:
+        validate_target(args.url, own=args.i_own_this_target,
+                        require_query=not (args.data or args.json_data))
+        tp = not args.no_time_probe
+        if args.data or args.json_data:
+            data = (json.loads(args.json_data) if args.json_data
+                    else dict(urllib.parse.parse_qsl(args.data)))
+            if args.all_params:
+                results = scan_post_all(args.url, data, json_mode=bool(args.json_data),
+                                        time_probe=tp, delay=args.delay)
+            else:
+                results = [scan_post(args.url, data, param=args.param,
+                                     json_mode=bool(args.json_data),
+                                     time_probe=tp, delay=args.delay)]
+        elif args.all_params:
+            results = scan_all(args.url, time_probe=tp, delay=args.delay)
+        else:
+            results = [scan(args.url, param=args.param, time_probe=tp, delay=args.delay)]
+    except (ValueError, json.JSONDecodeError) as e:
         sys.exit(str(e))
-    result = scan(args.url, param=args.param,
-                  time_probe=not args.no_time_probe, delay=args.delay)
-    print(render_text(result))
+    for r in results:
+        print(render_text(r)); print()
     if args.html:
+        page = render_html_multi(results) if len(results) > 1 else render_html(results[0])
         with open(args.html, "w", encoding="utf-8") as f:
-            f.write(render_html(result))
-        print(f"\nHTML 讲解报告已写入 {args.html}")
+            f.write(page)
+        print(f"HTML 讲解报告已写入 {args.html}")
 
 
 if __name__ == "__main__":
