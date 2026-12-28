@@ -102,6 +102,28 @@ class SQLTutorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sqltutor.scan_post(self.url("/search_post"), {})
 
+    def test_classify_db_error(self):
+        cases = {
+            "You have an error in your SQL syntax; check the manual": "MySQL",
+            "Warning: pg_query(): Query failed": "PostgreSQL",
+            "sqlite3.OperationalError: unrecognized token": "SQLite",
+            "ORA-01756: quoted string not properly terminated": "Oracle",
+            "Unclosed quotation mark after the character string": "SQL Server",
+        }
+        for body, db in cases.items():
+            got = sqltutor.classify_db_error(body)
+            self.assertIsNotNone(got, body)
+            self.assertEqual(got[0], db)
+            self.assertIn(db, got[2])  # 讲解里要讲清是哪种库
+        # 普通页面/笼统 error 不算数据库报错，避免误报
+        self.assertIsNone(sqltutor.classify_db_error("error: page not found"))
+        self.assertIsNone(sqltutor.classify_db_error("keyboard 199 元"))
+
+    def test_quote_probe_explains_db_type(self):
+        r = self.scan("/search_name?name=keyboard")
+        self.assertIn("SQLite", r.steps[1].actual)
+        self.assertGreater(r.steps[1].score, 0)
+
     def test_localhost_guard(self):
         with self.assertRaises(ValueError):
             sqltutor.validate_target("http://example.com/search?id=1")

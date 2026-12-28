@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SQLTutor v3.1: explainable, safe-mode SQL injection *detection* for learning.
+"""SQLTutor v4: explainable, safe-mode SQL injection *detection* for learning.
 
 Sends only harmless probes (a quote, true/false conditions, one short
 sleep-style delay). It never extracts data, writes to a database, evades
@@ -10,8 +10,34 @@ authorized to test the target.
 import argparse, html, json, sys, time, urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
-ERROR_SIGNS = ["sql syntax", "sqlite3.", "operationalerror", "unclosed quotation",
-               "you have an error in your sql", "ora-", "pg_query", "mysql_fetch"]
+# 报错指纹：每种数据库报错长得不一样。认出是哪种库，学习者就知道
+# 后面该查哪种方言（比如延迟函数），也明白"报错本身就是信息泄露"。
+DB_ERROR_SIGNS = [
+    ("MySQL", ["you have an error in your sql syntax", "mysql_fetch", "mysql_num_rows"]),
+    ("PostgreSQL", ["pg_query", "psql:", "postgresql query failed", "unterminated quoted string"]),
+    ("SQLite", ["sqlite3.", "sqlite error"]),
+    ("Oracle", ["ora-0", "ora-1"]),
+    ("SQL Server", ["unclosed quotation mark", "microsoft ole db", "odbc sql server"]),
+    ("通用 SQL", ["sql syntax", "operationalerror"]),
+]
+ERROR_SIGNS = [sign for _, signs in DB_ERROR_SIGNS for sign in signs]
+
+
+def classify_db_error(body):
+    """从响应里认数据库报错：返回 (库类型, 命中的指纹, 大白话讲解) 或 None。
+
+    只认明确指纹、不猜：页面里偶然出现 "error" 不算。认不出具体库但有
+    通用 SQL 报错痕迹时归为「通用 SQL」。讲解重点：报错说明输入进了
+    SQL 语法层，且把库类型泄露给了外面——生产环境应关掉详细报错。"""
+    low = body.lower()
+    for db, signs in DB_ERROR_SIGNS:
+        hit = next((x for x in signs if x in low), None)
+        if hit:
+            return db, hit, (f"这是 {db} 风格的报错（指纹：{hit}）。说明两件事："
+                             "①你的输入进了 SQL 语法层、把语句弄坏了；"
+                             f"②程序把内部报错直接吐给了外面，连用的哪种数据库都泄露了——"
+                             "生产环境应只给用户看一句笼统的「出错了」，细节写进内部日志。")
+    return None
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -47,7 +73,7 @@ class ScanResult:
 
 
 def fetch(url, data=None, content_type=None):
-    headers = {"User-Agent": "SQLTutor/0.3.1 (learning)"}
+    headers = {"User-Agent": "SQLTutor/0.4 (learning)"}
     if content_type:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=data, headers=headers)
@@ -115,14 +141,15 @@ def _scan_core(url, param, base, probe, time_probe=True, delay=2.0):
 
     # 2 引号探针（报错型）
     s1, b1, _ = probe(base + "'")
-    err = [e for e in ERROR_SIGNS if e in b1.lower()]
+    classified = classify_db_error(b1)
+    err = classified[1] if classified else None
     add(Step("第2步【引号探针】",
              "把值改成「基准+单引号」。引号在 SQL 里是字符串的边界：如果程序把输入直接拼进 SQL，"
              "多出的引号会把语句弄坏、数据库报错；如果用了参数化查询，引号只是普通字符，页面应无异常。",
              f"{param}={base + chr(39)!r}",
              "有漏洞：可能出现数据库报错；安全：无报错（最多查不到数据）",
-             f"状态 {s1}" + (f"，发现数据库报错特征：{err}" if err else "，没看到典型报错"),
-             "报错说明输入进了 SQL 语法层，苗头很强！" if err else "没报错不代表安全——很多程序会把报错藏起来，所以还要做下面的对比探针。",
+             f"状态 {s1}" + (f"，发现数据库报错：{classified[2]}" if classified else "，没看到典型报错"),
+             "报错说明输入进了 SQL 语法层，苗头很强！" if classified else "没报错不代表安全——很多程序会把报错藏起来，所以还要做下面的对比探针。",
              score=2 if err else 0))
 
     # 3 数字型真假对比
