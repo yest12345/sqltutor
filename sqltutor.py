@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SQLTutor v4: explainable, safe-mode SQL injection *detection* for learning.
+"""SQLTutor v5: explainable, safe-mode SQL injection *detection* for learning.
 
 Sends only harmless probes (a quote, true/false conditions, one short
 sleep-style delay). It never extracts data, writes to a database, evades
@@ -72,10 +72,12 @@ class ScanResult:
         return "未发现明显注入迹象（不等于绝对安全，可能是探针没覆盖到）"
 
 
-def fetch(url, data=None, content_type=None):
-    headers = {"User-Agent": "SQLTutor/0.4 (learning)"}
+def fetch(url, data=None, content_type=None, extra_headers=None):
+    headers = {"User-Agent": "SQLTutor/0.5 (learning)"}
     if content_type:
         headers["Content-Type"] = content_type
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers)
     t0 = time.time()
     try:
@@ -207,6 +209,54 @@ def scan_post_all(url, data, json_mode=False, fetch_fn=fetch,
                       time_probe=time_probe, delay=delay) for n in data]
 
 
+def parse_cookies(text):
+    """把 'id=1; theme=dark' 解析成 dict。Cookie 也是用户输入：
+    很多程序把 Cookie 里的 id/语言/排序直接拼进 SQL，以为“藏在请求头里就没人改”——
+    其实浏览器/Burp 改 Cookie 和改 URL 一样容易，所以同样要测。"""
+    cookies = {}
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Cookie 格式不对：{part!r}，应为 名字=值，如 'id=1; theme=dark'")
+        k, v = part.split("=", 1)
+        cookies[k.strip()] = v.strip()
+    if not cookies:
+        raise ValueError("Cookie 为空，没法测。例：--cookie 'id=1'")
+    return cookies
+
+
+def scan_cookie(url, cookies, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
+    """Cookie 参数检测：只改目标 Cookie、其余原样保留，探针与 GET/POST 共用同一套。"""
+    if isinstance(cookies, str):
+        cookies = parse_cookies(cookies)
+    if not cookies:
+        raise ValueError("Cookie 为空，没法测。例：--cookie 'id=1'")
+    param = param or next(iter(cookies))
+    if param not in cookies:
+        raise ValueError(f"Cookie 里没有参数 {param!r}；现有参数：{list(cookies)}")
+    def probe(value):
+        jar = dict(cookies); jar[param] = value
+        header = "; ".join(f"{k}={v}" for k, v in jar.items())
+        return fetch_fn(url, extra_headers={"Cookie": header})
+    return _scan_core(url, f"Cookie:{param}", str(cookies[param]), probe, time_probe, delay)
+
+
+def scan_header(url, headers, param=None, fetch_fn=fetch, time_probe=True, delay=2.0):
+    """自定义请求头参数检测（如 X-User-Id、X-Forwarded-For 被记日志/拼 SQL 时）。
+    道理同 Cookie：请求头是客户端发的，完全可控，不能因为“普通用户看不见”就信任它。"""
+    if not headers:
+        raise ValueError("请求头为空，没法测。例：--header 'X-User-Id: 1'")
+    param = param or next(iter(headers))
+    if param not in headers:
+        raise ValueError(f"请求头里没有 {param!r}；现有：{list(headers)}")
+    def probe(value):
+        hdrs = dict(headers); hdrs[param] = value
+        return fetch_fn(url, extra_headers=hdrs)
+    return _scan_core(url, f"Header:{param}", str(headers[param]), probe, time_probe, delay)
+
+
 def _time_step(url, param, base, baseline_t, delay, probe):
     """保守的时间探针：只用一种 sleep 风格、短延迟、命中后复测一次确认。
 
@@ -327,6 +377,43 @@ def render_html_multi(results):
             + overview + "<hr>".join(pages) + "</body></html>\n")
 
 
+def _md_cell(text):
+    """把文本塞进 Markdown 表格前先转义，避免 | 和换行把表格撑坏。"""
+    return str(text).replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")
+
+
+def render_markdown(result):
+    """Markdown 讲解报告：方便贴进笔记/博客/GitHub，内容与 HTML 版一致。"""
+    lines = ["# SQLTutor 讲解报告", "",
+             f"- 目标：`{result.url}`",
+             f"- 参数：`{result.param}={result.base}`",
+             f"- **结论：{result.verdict}（证据分 {result.score}）**", ""]
+    for s in result.steps:
+        hit = f"（命中 +{s.score}）" if s.score else ""
+        lines += [f"## {s.title}{hit}", "",
+                  "| 项目 | 内容 |", "| --- | --- |",
+                  f"| 为什么发这个请求 | {_md_cell(s.why)} |",
+                  f"| 请求 | `{_md_cell(s.request).replace('`', chr(39))}` |",
+                  f"| 预期 | {_md_cell(s.expected)} |",
+                  f"| 实际 | {_md_cell(s.actual)} |",
+                  f"| 小结论 | {_md_cell(s.conclusion)} |", ""]
+    lines += ["修复方法：参数化查询（预编译），永远不要把用户输入拼进 SQL。", "",
+              "> 本报告由 SQLTutor 安全模式生成：只发无害探针，不提取数据。"
+              "仅用于授权测试与学习。", ""]
+    return "\n".join(lines)
+
+
+def render_markdown_multi(results):
+    """多参数 Markdown 报告：顶部总览表 + 逐个参数的讲解。"""
+    lines = ["# SQLTutor 多参数讲解报告", "",
+             "| 参数 | 证据分 | 结论 |", "| --- | --- | --- |"]
+    lines += [f"| `{r.param}={r.base}` | {r.score} | {_md_cell(r.verdict)} |"
+              for r in results]
+    lines += ["", "下面逐个参数讲清每一步为什么发、看到了什么。", ""]
+    return "\n".join(lines) + "\n---\n\n".join(
+        render_markdown(r) for r in results)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="会讲课的 SQL 注入检测（安全模式）")
     ap.add_argument("url", help="带参数的 URL，如 http://127.0.0.1:8765/search?id=1")
@@ -335,8 +422,13 @@ def main(argv=None):
                     help="逐个检测 URL 里的全部参数（与 --param 二选一）")
     ap.add_argument("--explain", action="store_true", help="逐步讲解（默认开，保留兼容）")
     ap.add_argument("--html", metavar="PATH", help="同时生成 HTML 讲解报告到 PATH")
+    ap.add_argument("--md", metavar="PATH",
+                    help="同时生成 Markdown 讲解报告到 PATH（方便贴笔记/GitHub）")
     ap.add_argument("--data", help="POST 表单数据，如 'id=1&name=keyboard'（参数不在 URL 里时用）")
     ap.add_argument("--json-data", help='POST JSON 数据，如 \'{"name": "keyboard"}\'')
+    ap.add_argument("--cookie", help="Cookie 参数，如 'id=1; theme=dark'（配合 --param 指定测哪个）")
+    ap.add_argument("--header", action="append", default=[],
+                    help="自定义请求头，如 'X-User-Id: 1'，可重复；配合 --param 指定测哪个")
     ap.add_argument("--no-time-probe", action="store_true", help="跳过时间延迟探针")
     ap.add_argument("--delay", type=float, default=2.0, help="时间探针延迟秒数（0.5–5，默认 2）")
     ap.add_argument("--i-own-this-target", action="store_true",
@@ -344,13 +436,34 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not 0.5 <= args.delay <= 5:
         ap.error("--delay 必须在 0.5–5 秒之间（保守短延迟）")
-    if args.data and args.json_data:
-        ap.error("--data 与 --json-data 二选一")
+    modes = sum(bool(x) for x in (args.data, args.json_data, args.cookie, args.header))
+    if modes > 1:
+        ap.error("--data / --json-data / --cookie / --header 四选一")
     try:
         validate_target(args.url, own=args.i_own_this_target,
-                        require_query=not (args.data or args.json_data))
+                        require_query=not (args.data or args.json_data or args.cookie or args.header))
         tp = not args.no_time_probe
-        if args.data or args.json_data:
+        if args.cookie:
+            cookies = parse_cookies(args.cookie)
+            if args.all_params:
+                results = [scan_cookie(args.url, cookies, param=n, time_probe=tp, delay=args.delay)
+                           for n in cookies]
+            else:
+                results = [scan_cookie(args.url, cookies, param=args.param,
+                                       time_probe=tp, delay=args.delay)]
+        elif args.header:
+            headers = {}
+            for h in args.header:
+                if ":" not in h:
+                    raise ValueError(f"请求头格式不对：{h!r}，应为 '名字: 值'，如 'X-User-Id: 1'")
+                k, v = h.split(":", 1); headers[k.strip()] = v.strip()
+            if args.all_params:
+                results = [scan_header(args.url, headers, param=n, time_probe=tp, delay=args.delay)
+                           for n in headers]
+            else:
+                results = [scan_header(args.url, headers, param=args.param,
+                                       time_probe=tp, delay=args.delay)]
+        elif args.data or args.json_data:
             data = (json.loads(args.json_data) if args.json_data
                     else dict(urllib.parse.parse_qsl(args.data)))
             if args.all_params:
@@ -373,6 +486,12 @@ def main(argv=None):
         with open(args.html, "w", encoding="utf-8") as f:
             f.write(page)
         print(f"HTML 讲解报告已写入 {args.html}")
+    if args.md:
+        page = (render_markdown_multi(results) if len(results) > 1
+                else render_markdown(results[0]))
+        with open(args.md, "w", encoding="utf-8") as f:
+            f.write(page)
+        print(f"Markdown 讲解报告已写入 {args.md}")
 
 
 if __name__ == "__main__":

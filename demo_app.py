@@ -12,6 +12,8 @@ Endpoints:
   POST /safe_post    form id=1      parameterized (the fix)
   POST /search_json  JSON {"name": "keyboard"}  concatenated (the bug)
   POST /safe_json    JSON {"name": "keyboard"}  parameterized (the fix)
+  /search_cookie   Cookie id=1 concatenated (the bug); /safe_cookie parameterized
+  /search_header   header X-User-Id: 1 concatenated (the bug); /safe_header parameterized
 
 SQLite has no native SLEEP, so we register sleep(seconds) (capped at 5s)
 to simulate MySQL-style SLEEP() for the time-delay probe lesson.
@@ -59,6 +61,24 @@ class H(BaseHTTPRequestHandler):
                         f"SELECT name,price FROM products WHERE id={q.get('id', '1')} "
                         f"AND name='{q.get('name', 'keyboard')}'"
                     ).fetchall()
+                elif p.path in ("/search_cookie", "/safe_cookie"):
+                    jar = dict(x.strip().split("=", 1) for x in
+                               self.headers.get("Cookie", "id=1").split(";") if "=" in x)
+                    if p.path == "/safe_cookie":
+                        rows = db.execute("SELECT name,price FROM products WHERE id=?",
+                                          (jar.get("id", "1"),)).fetchall()
+                    else:  # deliberately vulnerable: Cookie value concatenated
+                        rows = db.execute(
+                            f"SELECT name,price FROM products WHERE id={jar.get('id', '1')}"
+                        ).fetchall()
+                elif p.path in ("/search_header", "/safe_header"):
+                    uid = self.headers.get("X-User-Id", "1")
+                    if p.path == "/safe_header":
+                        rows = db.execute("SELECT name,price FROM products WHERE id=?",
+                                          (uid,)).fetchall()
+                    else:  # deliberately vulnerable: header value concatenated
+                        rows = db.execute(
+                            f"SELECT name,price FROM products WHERE id={uid}").fetchall()
                 elif p.path == "/safe_multi":
                     rows = db.execute(
                         "SELECT name,price FROM products WHERE id=? AND name=?",

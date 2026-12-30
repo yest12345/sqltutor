@@ -124,6 +124,41 @@ class SQLTutorTest(unittest.TestCase):
         self.assertIn("SQLite", r.steps[1].actual)
         self.assertGreater(r.steps[1].score, 0)
 
+    def test_cookie_vulnerable_and_safe(self):
+        r = sqltutor.scan_cookie(self.url("/search_cookie"), "id=1; theme=dark", delay=0.8)
+        self.assertGreaterEqual(r.score, 4)
+        self.assertEqual(r.param, "Cookie:id")
+        r = sqltutor.scan_cookie(self.url("/safe_cookie"), "id=1", delay=0.8)
+        self.assertEqual(r.score, 0)
+        with self.assertRaises(ValueError):
+            sqltutor.scan_cookie(self.url("/search_cookie"), "id=1", param="nope")
+        with self.assertRaises(ValueError):
+            sqltutor.parse_cookies("no-equals-sign")
+
+    def test_header_vulnerable_and_safe(self):
+        r = sqltutor.scan_header(self.url("/search_header"), {"X-User-Id": "1"}, delay=0.8)
+        self.assertGreaterEqual(r.score, 4)
+        self.assertEqual(r.param, "Header:X-User-Id")
+        r = sqltutor.scan_header(self.url("/safe_header"), {"X-User-Id": "1"}, delay=0.8)
+        self.assertEqual(r.score, 0)
+        with self.assertRaises(ValueError):
+            sqltutor.scan_header(self.url("/search_header"), {})
+
+    def test_markdown_report(self):
+        r = self.scan("/search?id=1")
+        page = sqltutor.render_markdown(r)
+        for keyword in ("# SQLTutor 讲解报告", "为什么发这个请求", "高度疑似",
+                        "参数化查询", "不提取数据"):
+            self.assertIn(keyword, page)
+        # 多参数版顶部要有总览表
+        results = sqltutor.scan_all(self.url("/safe_multi?id=1&name=keyboard"),
+                                    delay=0.8)
+        multi = sqltutor.render_markdown_multi(results)
+        self.assertIn("多参数讲解报告", multi)
+        self.assertIn("| `id=1` | 0 |", multi)
+        # 表格转义：竖线不能把表格撑坏
+        self.assertEqual(sqltutor._md_cell("a|b\nc"), "a\\|b c")
+
     def test_localhost_guard(self):
         with self.assertRaises(ValueError):
             sqltutor.validate_target("http://example.com/search?id=1")

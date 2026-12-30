@@ -38,15 +38,19 @@ python3 demo_app.py
 #   字符型漏洞版 /search_name?name=keyboard   安全版 /safe_name?name=keyboard
 #   多参数漏洞版 /search_multi?id=1&name=keyboard   安全版 /safe_multi?id=1&name=keyboard
 #   POST表单漏洞版 /search_post (id=1)  安全版 /safe_post；POST JSON漏洞版 /search_json 安全版 /safe_json
+#   Cookie漏洞版 /search_cookie (Cookie: id=1) 安全版 /safe_cookie；请求头漏洞版 /search_header (X-User-Id: 1) 安全版 /safe_header
 
 # 2. 检测并看讲解（可同时生成 HTML 报告）
-python3 sqltutor.py "http://127.0.0.1:8765/search?id=1" --explain --html report.html
+python3 sqltutor.py "http://127.0.0.1:8765/search?id=1" --explain --html report.html --md report.md
 python3 sqltutor.py "http://127.0.0.1:8765/search_name?name=keyboard" --explain
 # 多参数逐个测（其余参数保持原值，每个参数单独下结论）
 python3 sqltutor.py "http://127.0.0.1:8765/search_multi?id=1&name=keyboard" --all-params --html report.html
 # POST 参数（登录框、搜索框常走 POST，参数不在 URL 里；检测道理和 GET 一样，只是信封不同）
 python3 sqltutor.py "http://127.0.0.1:8765/search_post" --data 'id=1' --explain
 python3 sqltutor.py "http://127.0.0.1:8765/search_json" --json-data '{"name": "keyboard"}' --explain
+# Cookie / 请求头参数（藏在请求头里不等于可信，客户端照样能改；探针与 GET 共用同一套）
+python3 sqltutor.py "http://127.0.0.1:8765/search_cookie" --cookie 'id=1; theme=dark' --param id --explain
+python3 sqltutor.py "http://127.0.0.1:8765/search_header" --header 'X-User-Id: 1' --explain
 
 # 可选：--no-time-probe 跳过时间探针；--delay 1 调整延迟秒数（0.5–5）
 
@@ -63,7 +67,9 @@ python3 -m unittest -v
 - [x] v1：基准 + 引号探针 + 数字型真假对比，中文讲解，本地靶场
 - [x] v2：字符型检测、时间延迟探针（含误报讲解与复测）、HTML 讲解报告、自动化测试
 - [x] v3：多参数逐个测（`--all-params`，含多参数 HTML 总览报告）、POST 表单与 JSON 参数检测（`--data` / `--json-data`，靶场含对应漏洞版/安全版）
-- [ ] v4：报错信息分类讲解（不同数据库报错长什么样、说明什么）
-- [ ] v5：网页可视化界面（输入 URL、逐步动画演示请求过程）
+- [x] v4：报错信息分类讲解（认 MySQL/PostgreSQL/SQLite/Oracle/SQL Server 报错指纹，讲清信息泄露）
+- [x] v5：Cookie / 自定义请求头参数检测（`--cookie` / `--header`，靶场含对应漏洞版/安全版）
+- [x] 报告导出 Markdown（`--md report.md`，多参数含总览表，方便贴笔记/GitHub）
+- [ ] v6：网页可视化界面（输入 URL、逐步动画演示请求过程）
 - [x] 上线 GitHub（github.com/yest12345/sqltutor）
 - [ ] 写一篇学习向介绍（面试可讲：威胁模型、误报控制、安全边界设计）
