@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SQLTutor v5: explainable, safe-mode SQL injection *detection* for learning.
+"""SQLTutor v6: explainable, safe-mode SQL injection *detection* for learning.
 
 Sends only harmless probes (a quote, true/false conditions, one short
 sleep-style delay). It never extracts data, writes to a database, evades
@@ -414,9 +414,86 @@ def render_markdown_multi(results):
         render_markdown(r) for r in results)
 
 
+def render_home(error=""):
+    """v6 网页界面首页：填 URL 和参数名，提交后在浏览器里看讲解报告。
+    大白话：命令行对新手不友好，网页版把「填地址→点检测→看每一步讲解」
+    做成一个表单；检测逻辑和 CLI 完全共用，只是换了个入口。"""
+    esc = html.escape
+    err = f'<p class="err">{esc(error)}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>SQLTutor 网页版</title>
+<style>
+body{{font-family:system-ui,sans-serif;max-width:760px;margin:2em auto;padding:0 1em;line-height:1.7;color:#222}}
+label{{display:block;margin:1em 0 .3em;font-weight:600}}
+input{{width:100%;padding:.6em;border:1px solid #ccc;border-radius:8px;box-sizing:border-box}}
+button{{margin-top:1.2em;padding:.6em 1.6em;border:0;border-radius:8px;background:#d97706;color:#fff;font-size:1em;cursor:pointer}}
+.err{{background:#fef2f2;border:1px solid #fca5a5;border-radius:8px;padding:.6em 1em}}
+code{{background:#f3f4f6;padding:.1em .4em;border-radius:4px}}
+</style></head><body>
+<h1>SQLTutor 网页版</h1>
+<p>会讲课的 SQL 注入检测：只发无害探针（引号、真假条件、短延迟），
+不提取数据。网页版只允许测本机靶场（如先运行 <code>python3 demo_app.py</code>）。</p>
+{err}
+<form method="get" action="/scan">
+<label>目标 URL（带参数）</label>
+<input name="url" placeholder="http://127.0.0.1:8765/search?id=1" required>
+<label>参数名（留空取第一个）</label>
+<input name="param" placeholder="id">
+<button type="submit">开始检测并讲解</button>
+</form>
+<p><small>仅用于授权测试与学习。测非本机授权目标请用命令行并加 --i-own-this-target。</small></p>
+</body></html>
+"""
+
+
+def web_scan(url, param=None, fetch_fn=fetch, delay=2.0):
+    """网页版检测入口：先过安全校验（只许本机），再共用 scan + HTML 报告。
+    网页入口不提供「我授权了」开关——浏览器里点一下就能打别人站点太危险，
+    非本机目标一律走命令行显式声明。"""
+    validate_target(url, own=False)
+    result = scan(url, param=param or None, fetch_fn=fetch_fn, delay=delay)
+    return render_html(result)
+
+
+def serve(port=8766):
+    """启动网页版（只绑 127.0.0.1，本机外访问不到）。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            p = urllib.parse.urlparse(self.path)
+            qs = dict(urllib.parse.parse_qsl(p.query))
+            try:
+                if p.path == "/":
+                    body, code = render_home(), 200
+                elif p.path == "/scan":
+                    body, code = web_scan(qs.get("url", ""), qs.get("param")), 200
+                else:
+                    body, code = render_home("页面不存在，回到首页填 URL。"), 404
+            except (ValueError, urllib.error.URLError) as e:
+                body, code = render_home(f"检测没跑起来：{e}"), 400
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"SQLTutor 网页版已启动：http://127.0.0.1:{port}/（Ctrl+C 停止）")
+    server.serve_forever()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="会讲课的 SQL 注入检测（安全模式）")
-    ap.add_argument("url", help="带参数的 URL，如 http://127.0.0.1:8765/search?id=1")
+    ap.add_argument("url", nargs="?", help="带参数的 URL，如 http://127.0.0.1:8765/search?id=1")
+    ap.add_argument("--serve", action="store_true",
+                    help="启动网页版界面（只绑本机，默认端口 8766）")
+    ap.add_argument("--port", type=int, default=8766, help="网页版端口（默认 8766）")
     ap.add_argument("--param", help="要测的参数名（默认取第一个）")
     ap.add_argument("--all-params", action="store_true",
                     help="逐个检测 URL 里的全部参数（与 --param 二选一）")
@@ -434,6 +511,11 @@ def main(argv=None):
     ap.add_argument("--i-own-this-target", action="store_true",
                     help="断言这是你拥有/获授权测试的目标（非本机时必需）")
     args = ap.parse_args(argv)
+    if args.serve:
+        serve(port=args.port)
+        return
+    if not args.url:
+        ap.error("缺少 URL（或用 --serve 启动网页版）")
     if not 0.5 <= args.delay <= 5:
         ap.error("--delay 必须在 0.5–5 秒之间（保守短延迟）")
     modes = sum(bool(x) for x in (args.data, args.json_data, args.cookie, args.header))

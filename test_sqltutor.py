@@ -159,6 +159,19 @@ class SQLTutorTest(unittest.TestCase):
         # 表格转义：竖线不能把表格撑坏
         self.assertEqual(sqltutor._md_cell("a|b\nc"), "a\\|b c")
 
+    def test_web_ui_home_and_scan(self):
+        home = sqltutor.render_home()
+        self.assertIn("SQLTutor 网页版", home)
+        self.assertIn('action="/scan"', home)
+        # 错误提示要转义，不能把输入当标签塞进页面
+        self.assertNotIn("<script>", sqltutor.render_home("<script>alert(1)</script>"))
+        page = sqltutor.web_scan(self.url("/search?id=1"), delay=0.8)
+        self.assertIn("讲解报告", page)
+        self.assertIn("高度疑似", page)
+        # 网页版只许本机：非本机目标直接拒绝，不提供授权开关
+        with self.assertRaises(ValueError):
+            sqltutor.web_scan("http://example.com/search?id=1")
+
     def test_localhost_guard(self):
         with self.assertRaises(ValueError):
             sqltutor.validate_target("http://example.com/search?id=1")

@@ -52,6 +52,9 @@ python3 sqltutor.py "http://127.0.0.1:8765/search_json" --json-data '{"name": "k
 python3 sqltutor.py "http://127.0.0.1:8765/search_cookie" --cookie 'id=1; theme=dark' --param id --explain
 python3 sqltutor.py "http://127.0.0.1:8765/search_header" --header 'X-User-Id: 1' --explain
 
+# 网页版（v6）：浏览器里填 URL、点检测、看讲解报告；只绑本机、只测本机靶场
+python3 sqltutor.py --serve            # 打开 http://127.0.0.1:8766/
+
 # 可选：--no-time-probe 跳过时间探针；--delay 1 调整延迟秒数（0.5–5）
 
 # 3. 跑自动化测试（漏洞版/安全版/字符型/多参数/HTML/安全边界）
@@ -70,6 +73,6 @@ python3 -m unittest -v
 - [x] v4：报错信息分类讲解（认 MySQL/PostgreSQL/SQLite/Oracle/SQL Server 报错指纹，讲清信息泄露）
 - [x] v5：Cookie / 自定义请求头参数检测（`--cookie` / `--header`，靶场含对应漏洞版/安全版）
 - [x] 报告导出 Markdown（`--md report.md`，多参数含总览表，方便贴笔记/GitHub）
-- [ ] v6：网页可视化界面（输入 URL、逐步动画演示请求过程）
+- [x] v6：网页可视化界面（`--serve`，浏览器填 URL 看讲解报告；只绑本机、只测本机靶场）
 - [x] 上线 GitHub（github.com/yest12345/sqltutor）
 - [ ] 写一篇学习向介绍（面试可讲：威胁模型、误报控制、安全边界设计）
