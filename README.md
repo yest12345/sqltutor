@@ -75,4 +75,4 @@ python3 -m unittest -v
 - [x] 报告导出 Markdown（`--md report.md`，多参数含总览表，方便贴笔记/GitHub）
 - [x] v6：网页可视化界面（`--serve`，浏览器填 URL 看讲解报告；只绑本机、只测本机靶场）
 - [x] 上线 GitHub（github.com/yest12345/sqltutor）
-- [ ] 写一篇学习向介绍（面试可讲：威胁模型、误报控制、安全边界设计）
+- [x] 学习向介绍 [LEARN.md](LEARN.md)（面试可讲：威胁模型、误报控制、安全边界设计）
